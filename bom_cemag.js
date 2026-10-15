@@ -1291,54 +1291,78 @@ async function executarTratamentoSomente() {
     }
     console.log(`  Lote ${loteNum}/${totalLotes} — ${lote.length} chaves`);
 
-    if (loteNum > 1) {
-      console.log(`    Reiniciando tela do BOM para o lote ${loteNum}...`);
-      await abrirBomCemag({ pularConsultasGerenciais: true });
-    }
-
-    // Preencher campos fixos + recursos do lote
-    await preencherCamposFixos(lote.join(';'));
-
-    // Clicar em Executar
-    const execRoot = await dom();
-    let execNodeId = null;
-    function findExec(node) {
-      if (node.nodeName === 'BUTTON' || node.nodeName === 'A') {
-        const txt = (node.children || []).map(c => c.nodeValue || c.children?.[0]?.nodeValue || '').join('').trim();
-        if (txt === 'Executar') { execNodeId = node.nodeId; return; }
+    // Cada lote roda num try/catch próprio — se UM lote falhar (timeout,
+    // seletor não achado, ERP engasgar etc.), os lotes já extraídos até
+    // aqui não podem ser perdidos: sem isso, a exceção subia direto pra
+    // fora do loop e pulava a etapa de salvar (mais abaixo), perdendo TODA
+    // a extração já feita e exigindo raspar tudo de novo do ERP. Agora só
+    // registra o erro e para de processar novos lotes — o que já está em
+    // lista_dados segue pro salvamento (aba "BOM RAW") antes mesmo de
+    // tentar o tratamento. Pedido do usuário 2026-10-15.
+    try {
+      if (loteNum > 1) {
+        console.log(`    Reiniciando tela do BOM para o lote ${loteNum}...`);
+        await abrirBomCemag({ pularConsultasGerenciais: true });
       }
-      for (const c of node.children || []) findExec(c);
-      for (const s of node.shadowRoots || []) findExec(s);
-      if (node.contentDocument) findExec(node.contentDocument);
+
+      // Preencher campos fixos + recursos do lote
+      await preencherCamposFixos(lote.join(';'));
+
+      // Clicar em Executar
+      const execRoot = await dom();
+      let execNodeId = null;
+      function findExec(node) {
+        if (node.nodeName === 'BUTTON' || node.nodeName === 'A') {
+          const txt = (node.children || []).map(c => c.nodeValue || c.children?.[0]?.nodeValue || '').join('').trim();
+          if (txt === 'Executar') { execNodeId = node.nodeId; return; }
+        }
+        for (const c of node.children || []) findExec(c);
+        for (const s of node.shadowRoots || []) findExec(s);
+        if (node.contentDocument) findExec(node.contentDocument);
+      }
+      findExec(execRoot);
+
+      if (execNodeId) {
+        await clickNode(execNodeId);
+      } else {
+        await page.click('text=Executar');
+      }
+
+      console.log(`    Executar clicado. Aguardando carregamento...`);
+      await waitForLoadingToFinish();
+      await waitForTableDataToStabilize();
+
+      await logarElementosPaginaCompletos(`lote_${loteNum}`);
+
+      // Extrair tabela de resultados
+      const dadosLote = await extrairTabelaRobusta();
+      lista_dados.push(...dadosLote);
+      console.log(`    Lote ${loteNum} concluído. Total acumulado: ${lista_dados.length} linhas.`);
+    } catch (error) {
+      console.log(`    ERRO no lote ${loteNum}: ${error.message}`);
+      console.log(`    Encerrando a extração aqui — ${lista_dados.length} linha(s) já extraída(s) serão salvas mesmo assim.`);
+      break;
     }
-    findExec(execRoot);
-
-    if (execNodeId) {
-      await clickNode(execNodeId);
-    } else {
-      await page.click('text=Executar');
-    }
-
-    console.log(`    Executar clicado. Aguardando carregamento...`);
-    await waitForLoadingToFinish();
-    await waitForTableDataToStabilize();
-
-    await logarElementosPaginaCompletos(`lote_${loteNum}`);
-
-    // Extrair tabela de resultados
-    const dadosLote = await extrairTabelaRobusta();
-    lista_dados.push(...dadosLote);
-    console.log(`    Lote ${loteNum} concluído. Total acumulado: ${lista_dados.length} linhas.`);
   }
 
   console.log(`\nTodos os lotes processados. Total de linhas: ${lista_dados.length}`);
 
-  // ── Aguardar comando antes de salvar ─────────────────────────────────────────
-  // Salvar Excel
+  // ── Salvar o RAW primeiro, só depois tratar ──────────────────────────────────
+  // Pedido do usuário 2026-10-15: guardar a informação extraída ANTES de
+  // tratar a tabela. tratarDadosFinais()/syncCarretasFromRows() podem levar
+  // um tempo (sync com o banco) e, se travarem de um jeito que o try/catch
+  // abaixo não pegar (ex.: processo derrubado no meio), antes disso a
+  // extração inteira (que pode levar bastante tempo pra raspar o ERP em
+  // vários lotes) se perdia por completo — agora o "BOM RAW" já está em
+  // disco antes de chegar perto do tratamento, e dá pra recuperar com
+  // `--tratar-only` mesmo que o resto falhe.
   if (lista_dados.length > 0) {
+    const outPath = RESULTADO_BOM_PATH;
     const wb = XLSX.utils.book_new();
     const wsRaw = XLSX.utils.aoa_to_sheet(lista_dados);
     XLSX.utils.book_append_sheet(wb, wsRaw, 'BOM RAW');
+    XLSX.writeFile(wb, outPath);
+    console.log(`BOM RAW salvo em: ${outPath} (${lista_dados.length} linha(s), antes do tratamento).`);
 
     try {
       const dadosTratados = await tratarDadosFinais(lista_dados);
@@ -1351,13 +1375,13 @@ async function executarTratamentoSomente() {
         deleteScopeCarretas: CARRETA_FILTRO.length > 0 ? CARRETA_FILTRO : null
       });
       console.log(`Sync banco: created=${syncStats.created}, updated=${syncStats.updated}, deleted=${syncStats.deleted}, existing_kept=${syncStats.existing_kept}`);
+
+      XLSX.writeFile(wb, outPath);
+      console.log(`Excel atualizado em: ${outPath} (BOM RAW + BOM TRATADO).`);
     } catch (error) {
       console.log(`Falha no tratamento final: ${error.message}`);
+      console.log(`BOM RAW já está salvo em ${outPath} — rode com --tratar-only pra tentar tratar de novo sem re-raspar o ERP.`);
     }
-
-    const outPath = RESULTADO_BOM_PATH;
-    XLSX.writeFile(wb, outPath);
-    console.log(`Excel salvo em: ${outPath}`);
   } else {
     console.log('Nenhuma linha extraída. Excel não foi gerado.');
   }
