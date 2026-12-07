@@ -16,7 +16,6 @@ require('dotenv').config();
 const XLSX = require('xlsx');
 const ROOT_DIR = __dirname;
 const RESULTADO_BOM_PATH = path.join(ROOT_DIR, 'resultado_bom.xlsx');
-const LOGS_DIR = path.join(ROOT_DIR, 'logs_dom');
 
 const MODO_TESTE = process.argv.includes('--teste');
 const MODO_TRATAR_ONLY = process.argv.includes('--tratar-only');
@@ -30,6 +29,10 @@ const MAX_LOTES = null;
 const MAX_TENTATIVAS_LOTE = 3;        // tentativas por lote antes de desistir dele
 const MAX_LOTES_FALHOS_SEGUIDOS = 2;  // lotes seguidos falhando = ERP fora do ar, encerra
 const CORES = ['VJ', 'VM', 'AN', 'LC', 'LJ', 'AM', 'AV', 'CO'];
+// Sufixos de cor que o extrairCarreta() tira do nome da carreta. CO/LJ/AM
+// ficam de fora de propósito: há itens do cadastro em que "CO" faz parte do
+// código e tem estrutura diferente (ex.: 037567 x 037567CO).
+const SUFIXO_COR_CARRETA = /(LC|LH|VM|VJ|AN|AV)$/u;
 const DB_SCHEMA = process.env.BASE_PROD;
 const CARRETAS_TABLE_NAME = process.env.CARRETAS_EXPLODIDAS_TABLE || 'cadastro_carretasexplodidas';
 const ITENS_EXPLODIDOS_TABLE_NAME = process.env.ITENS_EXPLODIDOS_TABLE || 'cadastro_itensexplodidos';
@@ -171,7 +174,7 @@ async function processarListaChaves() {
     }
   }
 
-  // Agrupa os restantes por base (removendo a cor) e sorteia 1 por grupo
+  // Agrupa os restantes por base (removendo a cor) e escolhe 1 por grupo
   const grupos = {};
   for (const item of comCoresFiltradas) {
     let encontrou = false;
@@ -190,9 +193,16 @@ async function processarListaChaves() {
     }
   }
 
-  const sorteados = Object.values(grupos).map(itens =>
-    itens[Math.floor(Math.random() * itens.length)]
-  );
+  // A estrutura (BOM) é a mesma em todas as cores, então basta explodir uma.
+  // Antes era sorteada (Math.random): quando caía em CO/LJ/AM — cores que o
+  // extrairCarreta() não remove — a carreta era gravada com outro nome
+  // (ex.: "623016CO" em vez de "623016") e o sync apagava as linhas do nome
+  // antigo. Agora a escolha é fixa: prefere uma cor que o extrairCarreta()
+  // remove e, entre elas, a primeira em ordem alfabética.
+  const sorteados = Object.values(grupos).map(itens => {
+    const ordenados = [...itens].sort();
+    return ordenados.find(item => SUFIXO_COR_CARRETA.test(item)) || ordenados[0];
+  });
 
   const listaCompleta = [...new Set([...codigoCarretas, ...sorteados])];
 
@@ -303,7 +313,7 @@ function extrairCarreta(produto) {
   if (produto == null || String(produto).trim() === '') return '';
   try {
     const prefixo = String(produto).split(' - ')[0].trim();
-    return prefixo.replace(/(LC|LH|VM|VJ|AN|AV)$/u, '').trim();
+    return prefixo.replace(SUFIXO_COR_CARRETA, '').trim();
   } catch {
     return '';
   }
@@ -1076,60 +1086,6 @@ async function executarTratamentoSomente() {
     return [];
   }
 
-  async function logarElementosPaginaCompletos(tag = 'extracao') {
-    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-    const baseDir = path.join(LOGS_DIR, `${stamp}_${tag}`);
-    fs.mkdirSync(baseDir, { recursive: true });
-
-    const frames = page.frames();
-    const resumo = [];
-
-    for (let i = 0; i < frames.length; i++) {
-      const frame = frames[i];
-      const payload = await frame.evaluate(() => {
-        const todos = [...document.querySelectorAll('*')].map((el) => ({
-          tag: el.tagName,
-          id: el.id || '',
-          class: el.className || '',
-          name: el.getAttribute('name') || '',
-          text: (el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 300),
-          outerHTML: (el.outerHTML || '').slice(0, 2000)
-        }));
-
-        return {
-          url: location.href,
-          title: document.title,
-          html: document.documentElement ? document.documentElement.outerHTML : '',
-          elementos: todos
-        };
-      }).catch((err) => ({
-        url: frame.url() || '',
-        title: '',
-        html: '',
-        elementos: [],
-        erro: String(err)
-      }));
-
-      const htmlPath = path.join(baseDir, `frame_${i}.html`);
-      const jsonPath = path.join(baseDir, `frame_${i}_elementos.json`);
-
-      fs.writeFileSync(htmlPath, payload.html || '', 'utf8');
-      fs.writeFileSync(jsonPath, JSON.stringify(payload, null, 2), 'utf8');
-
-      resumo.push({
-        frame: i,
-        url: payload.url || frame.url() || '[sem URL]',
-        elementos: payload.elementos ? payload.elementos.length : 0,
-        erro: payload.erro || ''
-      });
-    }
-
-    const resumoPath = path.join(baseDir, 'resumo.json');
-    fs.writeFileSync(resumoPath, JSON.stringify(resumo, null, 2), 'utf8');
-    console.log(`    DOM completo salvo em: ${baseDir}`);
-    console.log(`    Resumo dos frames: ${JSON.stringify(resumo)}`);
-  }
-
   async function preencherCamposFixos(recursosValor) {
     // Classe Recursos = Recursos
     await fillField('classeRecursos', 'Recursos');
@@ -1356,8 +1312,6 @@ async function executarTratamentoSomente() {
         console.log(`    Executar clicado${sufixoTentativa}. Aguardando carregamento...`);
         await waitForLoadingToFinish();
         const tabelaEstavel = await waitForTableDataToStabilize();
-
-        await logarElementosPaginaCompletos(tentativa > 1 ? `lote_${loteNum}_t${tentativa}` : `lote_${loteNum}`);
 
         // Extrair tabela de resultados
         const dadosTentativa = await extrairTabelaRobusta();
