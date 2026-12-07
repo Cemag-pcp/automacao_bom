@@ -27,6 +27,8 @@ const CARRETA_FILTRO = process.argv
 const BATCH_SIZE = 100;
 const TESTE_SIZE = 1;
 const MAX_LOTES = null;
+const MAX_TENTATIVAS_LOTE = 3;        // tentativas por lote antes de desistir dele
+const MAX_LOTES_FALHOS_SEGUIDOS = 2;  // lotes seguidos falhando = ERP fora do ar, encerra
 const CORES = ['VJ', 'VM', 'AN', 'LC', 'LJ', 'AM', 'AV', 'CO'];
 const DB_SCHEMA = process.env.BASE_PROD;
 const CARRETAS_TABLE_NAME = process.env.CARRETAS_EXPLODIDAS_TABLE || 'cadastro_carretasexplodidas';
@@ -644,9 +646,11 @@ async function executarTratamentoSomente() {
   if (!wb.SheetNames.includes('BOM TRATADO')) wb.SheetNames.push('BOM TRATADO');
 
   XLSX.writeFile(wb, outPath);
+  // O resultado_bom.xlsx pode ser o BOM RAW parcial de uma execução que falhou
+  // no meio — não dá pra garantir que está 100%, então aqui nunca apaga.
   const syncStats = await syncCarretasFromRows(dadosTratados, {
     updateExisting: true,
-    deleteMissing: true,
+    deleteMissing: false,
     deleteScopeCarretas: CARRETA_FILTRO.length > 0 ? CARRETA_FILTRO : null
   });
   console.log(`Tratamento final concluído a partir da aba "${nomeAbaOrigem}".`);
@@ -906,7 +910,7 @@ async function executarTratamentoSomente() {
 
         if (totalLinhas > 0 && ciclosEstaveis >= 6) {
           console.log(`    Tabela estabilizada com ${totalLinhas} linhas.`);
-          return;
+          return true;
         }
       }
 
@@ -919,6 +923,7 @@ async function executarTratamentoSomente() {
     }
 
     console.log('    [AVISO] Tabela não estabilizou antes do timeout; seguindo com a extração.');
+    return false;
   }
 
   function findById(root, id) {
@@ -1282,70 +1287,131 @@ async function executarTratamentoSomente() {
 
   const lista_dados = [];
 
+  // Só é permitido apagar linhas do banco se TODO o fluxo de consulta rodou
+  // 100%: todos os lotes processados, nenhum com erro, vazio ou com tabela
+  // que não estabilizou. Qualquer problema marca a extração como incompleta e
+  // o sync passa a só inserir/atualizar — evita apagar carretas que apenas
+  // não foram consultadas naquele dia.
+  let extracaoCompleta = !MODO_TESTE;
+  const motivosIncompleta = [];
+  if (MODO_TESTE) motivosIncompleta.push('modo teste');
+  let lotesFalhosSeguidos = 0;
+
   for (let i = 0; i < listaParaProcessar.length; i += BATCH_SIZE) {
     const lote = listaParaProcessar.slice(i, i + BATCH_SIZE);
     const loteNum = Math.floor(i / BATCH_SIZE) + 1;
     if (MAX_LOTES && loteNum > MAX_LOTES) {
       console.log(`Limite configurado atingido: encerrando após ${MAX_LOTES} lote(s).`);
+      extracaoCompleta = false;
+      motivosIncompleta.push(`limite MAX_LOTES=${MAX_LOTES} atingido`);
       break;
     }
     console.log(`  Lote ${loteNum}/${totalLotes} — ${lote.length} chaves`);
 
-    // Cada lote roda num try/catch próprio — se UM lote falhar (timeout,
-    // seletor não achado, ERP engasgar etc.), os lotes já extraídos até
-    // aqui não podem ser perdidos: sem isso, a exceção subia direto pra
-    // fora do loop e pulava a etapa de salvar (mais abaixo), perdendo TODA
-    // a extração já feita e exigindo raspar tudo de novo do ERP. Agora só
-    // registra o erro e para de processar novos lotes — o que já está em
-    // lista_dados segue pro salvamento (aba "BOM RAW") antes mesmo de
-    // tentar o tratamento. Pedido do usuário 2026-10-15.
-    try {
-      if (loteNum > 1) {
-        console.log(`    Reiniciando tela do BOM para o lote ${loteNum}...`);
-        await abrirBomCemag({ pularConsultasGerenciais: true });
-      }
+    // Cada lote tem até MAX_TENTATIVAS_LOTE tentativas. Uma tentativa só é
+    // considerada OK se não deu erro, a tabela estabilizou e veio pelo menos
+    // uma linha. Já aconteceu (27/11, 01/12, 02/12) do "Executar" não surtir
+    // efeito e a tela ficar no formulário de parâmetros: o lote vinha vazio,
+    // sem erro, e o sync apagava as carretas dele. Agora a tela é reaberta e
+    // o lote é consultado de novo.
+    //
+    // Os lotes já extraídos nunca são perdidos: o que estiver em lista_dados
+    // segue pro salvamento (aba "BOM RAW") mesmo que algum lote falhe.
+    let dadosLote = [];
+    let loteOk = false;
+    let ultimaFalha = '';
+    let navegadorFechado = false;
 
-      // Preencher campos fixos + recursos do lote
-      await preencherCamposFixos(lote.join(';'));
-
-      // Clicar em Executar
-      const execRoot = await dom();
-      let execNodeId = null;
-      function findExec(node) {
-        if (node.nodeName === 'BUTTON' || node.nodeName === 'A') {
-          const txt = (node.children || []).map(c => c.nodeValue || c.children?.[0]?.nodeValue || '').join('').trim();
-          if (txt === 'Executar') { execNodeId = node.nodeId; return; }
+    for (let tentativa = 1; tentativa <= MAX_TENTATIVAS_LOTE; tentativa++) {
+      const sufixoTentativa = tentativa > 1 ? ` (tentativa ${tentativa}/${MAX_TENTATIVAS_LOTE})` : '';
+      try {
+        if (loteNum > 1 || tentativa > 1) {
+          console.log(`    Reiniciando tela do BOM para o lote ${loteNum}${sufixoTentativa}...`);
+          await abrirBomCemag({ pularConsultasGerenciais: true });
         }
-        for (const c of node.children || []) findExec(c);
-        for (const s of node.shadowRoots || []) findExec(s);
-        if (node.contentDocument) findExec(node.contentDocument);
+
+        // Preencher campos fixos + recursos do lote
+        await preencherCamposFixos(lote.join(';'));
+
+        // Clicar em Executar
+        const execRoot = await dom();
+        let execNodeId = null;
+        function findExec(node) {
+          if (node.nodeName === 'BUTTON' || node.nodeName === 'A') {
+            const txt = (node.children || []).map(c => c.nodeValue || c.children?.[0]?.nodeValue || '').join('').trim();
+            if (txt === 'Executar') { execNodeId = node.nodeId; return; }
+          }
+          for (const c of node.children || []) findExec(c);
+          for (const s of node.shadowRoots || []) findExec(s);
+          if (node.contentDocument) findExec(node.contentDocument);
+        }
+        findExec(execRoot);
+
+        if (execNodeId) {
+          await clickNode(execNodeId);
+        } else {
+          await page.click('text=Executar');
+        }
+
+        console.log(`    Executar clicado${sufixoTentativa}. Aguardando carregamento...`);
+        await waitForLoadingToFinish();
+        const tabelaEstavel = await waitForTableDataToStabilize();
+
+        await logarElementosPaginaCompletos(tentativa > 1 ? `lote_${loteNum}_t${tentativa}` : `lote_${loteNum}`);
+
+        // Extrair tabela de resultados
+        const dadosTentativa = await extrairTabelaRobusta();
+        if (dadosTentativa.length > 0) dadosLote = dadosTentativa;
+
+        if (dadosTentativa.length > 0 && tabelaEstavel) {
+          loteOk = true;
+          break;
+        }
+        ultimaFalha = dadosTentativa.length === 0 ? 'nenhuma linha extraída' : 'tabela não estabilizou';
+      } catch (error) {
+        ultimaFalha = error.message;
+        if (page.isClosed()) {
+          navegadorFechado = true;
+          break;
+        }
       }
-      findExec(execRoot);
+      console.log(`    [AVISO] Lote ${loteNum} falhou${sufixoTentativa}: ${ultimaFalha}`);
+    }
 
-      if (execNodeId) {
-        await clickNode(execNodeId);
-      } else {
-        await page.click('text=Executar');
-      }
+    // Se nenhuma tentativa ficou 100%, guarda o melhor que veio (pode ser
+    // parcial) mas marca a extração como incompleta — assim nada é apagado.
+    lista_dados.push(...dadosLote);
 
-      console.log(`    Executar clicado. Aguardando carregamento...`);
-      await waitForLoadingToFinish();
-      await waitForTableDataToStabilize();
-
-      await logarElementosPaginaCompletos(`lote_${loteNum}`);
-
-      // Extrair tabela de resultados
-      const dadosLote = await extrairTabelaRobusta();
-      lista_dados.push(...dadosLote);
+    if (loteOk) {
+      lotesFalhosSeguidos = 0;
       console.log(`    Lote ${loteNum} concluído. Total acumulado: ${lista_dados.length} linhas.`);
-    } catch (error) {
-      console.log(`    ERRO no lote ${loteNum}: ${error.message}`);
+      continue;
+    }
+
+    extracaoCompleta = false;
+    motivosIncompleta.push(`lote ${loteNum}: ${ultimaFalha}`);
+    lotesFalhosSeguidos += 1;
+
+    if (navegadorFechado) {
+      console.log(`    ERRO no lote ${loteNum}: navegador fechado (${ultimaFalha}).`);
       console.log(`    Encerrando a extração aqui — ${lista_dados.length} linha(s) já extraída(s) serão salvas mesmo assim.`);
       break;
     }
+    if (lotesFalhosSeguidos >= MAX_LOTES_FALHOS_SEGUIDOS) {
+      console.log(`    ${lotesFalhosSeguidos} lotes seguidos falharam mesmo com novas tentativas — o ERP parece fora do ar.`);
+      console.log(`    Encerrando a extração aqui — ${lista_dados.length} linha(s) já extraída(s) serão salvas mesmo assim.`);
+      break;
+    }
+    console.log(`    Lote ${loteNum} falhou após ${MAX_TENTATIVAS_LOTE} tentativa(s); seguindo para o próximo lote.`);
   }
 
   console.log(`\nTodos os lotes processados. Total de linhas: ${lista_dados.length}`);
+  if (extracaoCompleta) {
+    console.log('Extração 100% completa — linhas ausentes serão apagadas do banco.');
+  } else {
+    console.log('[AVISO] Extração INCOMPLETA — o sync NÃO vai apagar nada do banco (só inserir/atualizar).');
+    for (const motivo of motivosIncompleta) console.log(`    - ${motivo}`);
+  }
 
   // ── Salvar o RAW primeiro, só depois tratar ──────────────────────────────────
   // Pedido do usuário 2026-10-15: guardar a informação extraída ANTES de
@@ -1371,7 +1437,7 @@ async function executarTratamentoSomente() {
       console.log(`Tratamento final concluído. Linhas tratadas: ${dadosTratados.length}`);
       const syncStats = await syncCarretasFromRows(dadosTratados, {
         updateExisting: true,
-        deleteMissing: true,
+        deleteMissing: extracaoCompleta,
         deleteScopeCarretas: CARRETA_FILTRO.length > 0 ? CARRETA_FILTRO : null
       });
       console.log(`Sync banco: created=${syncStats.created}, updated=${syncStats.updated}, deleted=${syncStats.deleted}, existing_kept=${syncStats.existing_kept}`);
