@@ -3,24 +3,31 @@ setlocal
 
 cd /d "%~dp0"
 
+rem Pelo agendador (tarefa BOM_CEMAG_Diario) o bat e chamado com --agendado:
+rem nesse caso nao pausa no fim. Com pause a janela ficava aberta esperando
+rem uma tecla, a tarefa seguia "em execucao" e o agendador ignorava as
+rem execucoes dos dias seguintes (MultipleInstances = IgnoreNew).
+set "AGENDADO="
+if /i "%~1"=="--agendado" set "AGENDADO=1"
+
 where git >nul 2>nul
 if errorlevel 1 (
   echo [ERRO] Git nao encontrado no PATH.
-  pause
+  if not defined AGENDADO pause
   exit /b 1
 )
 
 where node >nul 2>nul
 if errorlevel 1 (
   echo [ERRO] Node.js nao encontrado no PATH.
-  pause
+  if not defined AGENDADO pause
   exit /b 1
 )
 
 where npm >nul 2>nul
 if errorlevel 1 (
   echo [ERRO] npm nao encontrado no PATH.
-  pause
+  if not defined AGENDADO pause
   exit /b 1
 )
 
@@ -28,7 +35,7 @@ echo [1/4] Atualizando repositorio...
 git pull --rebase
 if errorlevel 1 (
   echo [ERRO] git pull --rebase falhou.
-  pause
+  if not defined AGENDADO pause
   exit /b 1
 )
 
@@ -36,7 +43,7 @@ echo [2/4] Instalando dependencias npm...
 call npm install
 if errorlevel 1 (
   echo [ERRO] npm install falhou.
-  pause
+  if not defined AGENDADO pause
   exit /b 1
 )
 
@@ -44,7 +51,7 @@ echo [3/4] Instalando navegador do Playwright...
 call npx playwright install chromium
 if errorlevel 1 (
   echo [ERRO] npx playwright install chromium falhou.
-  pause
+  if not defined AGENDADO pause
   exit /b 1
 )
 
@@ -65,5 +72,5 @@ if not "%EXIT_CODE%"=="0" (
   echo [ERRO] A automacao terminou com codigo %EXIT_CODE%.
 )
 
-pause
+if not defined AGENDADO pause
 exit /b %EXIT_CODE%
