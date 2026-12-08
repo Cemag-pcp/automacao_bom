@@ -54,3 +54,4 @@ __pycache__/
 ## PyInstaller (interface.py -> AutomacaoBOM.exe) — artefatos intermediários
 build/
 *.spec
+logs_execucao/

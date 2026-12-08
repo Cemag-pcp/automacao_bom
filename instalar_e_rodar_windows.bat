@@ -10,6 +10,20 @@ rem execucoes dos dias seguintes (MultipleInstances = IgnoreNew).
 set "AGENDADO="
 if /i "%~1"=="--agendado" set "AGENDADO=1"
 
+rem Pelo agendador a janela fecha sozinha, entao toda a saida (git pull, npm
+rem e a automacao) vai para logs_execucao\explosao_AAAA-MM-DD_HHMM.log: o bat
+rem chama a si mesmo com a saida redirecionada. Logs com mais de 30 dias sao
+rem apagados. Pelo atalho nada muda: a saida fica na janela.
+if not defined AGENDADO goto inicio
+if /i "%~2"=="--logando" goto inicio
+if not exist "logs_execucao" mkdir "logs_execucao"
+for /f %%d in ('powershell -NoProfile -Command "Get-Date -Format yyyy-MM-dd_HHmm"') do set "LOG_STAMP=%%d"
+forfiles /p "logs_execucao" /m *.log /d -30 /c "cmd /c del @path" >nul 2>nul
+call "%~f0" --agendado --logando > "logs_execucao\explosao_%LOG_STAMP%.log" 2>&1
+exit /b %ERRORLEVEL%
+
+:inicio
+
 where git >nul 2>nul
 if errorlevel 1 (
   echo [ERRO] Git nao encontrado no PATH.
